@@ -203,14 +203,28 @@ struct GalleryView: View {
     }
 
     private func parse(_ json: Any) -> [RecFile] {
-        let inner = DeviceClient.value(json, ["Result"]) ?? json
+        // 兼容三种形状：{"Result":[...]} / {"Result":{"Result":[...]}} / [[{"Result":[...]}]]
+        if let arr = json as? [[String: Any]] {
+            var out: [RecFile] = []
+            for d in arr {
+                out += parse(d)
+            }
+            return out
+        }
+        guard let dict = json as? [String: Any] else { return [] }
+        let inner = DeviceClient.value(dict, ["Result"]) ?? dict
         if let arr = inner as? [[String: Any]] {
-            return arr.compactMap { RecFile(dict: $0) }
+            let direct = arr.compactMap { RecFile(dict: $0) }
+            if !direct.isEmpty { return direct }
+            var out: [RecFile] = []
+            for d in arr { out += parse(d) }
+            return out
         }
         if let d = inner as? [String: Any] {
             for (_, v) in d {
                 if let arr = v as? [[String: Any]] {
-                    return arr.compactMap { RecFile(dict: $0) }
+                    let direct = arr.compactMap { RecFile(dict: $0) }
+                    if !direct.isEmpty { return direct }
                 }
             }
         }

@@ -66,16 +66,18 @@ struct DeviceClient {
         }
         guard !data.isEmpty else { throw DeviceError(message: "空响应") }
 
-        var text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        // 设备可能把多个 JSON 对象首尾相接返回
-        if text.contains("}{") { text = text.replacingOccurrences(of: "}{", with: "},{") }
-        if text.hasPrefix("{") && text.contains("},{") { text = "[" + text + "]" }
-
-        if let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) {
-            return Reply(json: obj, bytes: data.count, status: http.statusCode)
-        }
+        // 先按原样解析（正常情况：{"ResultCode":"0","Result":[...]}）
         if let obj = try? JSONSerialization.jsonObject(with: data) {
             return Reply(json: obj, bytes: data.count, status: http.statusCode)
+        }
+
+        // 兜底：设备偶尔把多个 JSON 对象首尾相接返回 {...}{...}
+        var text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.contains("}{") {
+            text = "[" + text.replacingOccurrences(of: "}{", with: "},{") + "]"
+            if let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) {
+                return Reply(json: obj, bytes: data.count, status: http.statusCode)
+            }
         }
         throw DeviceError(message: "非 JSON \(data.count)B：\(text.prefix(60))")
     }
