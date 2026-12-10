@@ -33,6 +33,9 @@ final class Mp4TailPlayer: ObservableObject {
     private var feedTimer: DispatchSourceTimer?
     private var ptsNext: Int64 = 0
     private var stalledSeconds: Double = 0
+    private var lastFetchMs: Int = 0
+    private var maxGap: Double = 0
+    private var gapMark = Date()
 
     private let timescale: Int32 = 30000
     private let frameDur: Int64 = 1000       // 30000 / 30
@@ -81,6 +84,7 @@ final class Mp4TailPlayer: ObservableObject {
             guard let self, self.running else { return }
             guard !self.pending.isEmpty else {
                 self.stalledSeconds += 1.0 / 30.0
+                if self.stalledSeconds > self.maxGap { self.maxGap = self.stalledSeconds }
                 return
             }
             let item = self.pending.removeFirst()
@@ -173,13 +177,26 @@ final class Mp4TailPlayer: ObservableObject {
 
             // 4. 取新增样本并喂给显示层
             let count = parser.samples.count
+
+            // 4a. 断流追赶：缓冲空了超过 2 秒、且后面还积着一堆没喂的样本，
+            //     就别一帧帧补了 —— 直接跳到最近 1 秒的关键帧，画面立刻跟上。
+            if pending.isEmpty && stalledSeconds > 2.0 && count > fedIndex + parser.fps {
+                let target = count - parser.fps
+                let k = max(parser.keyframeIndex(atOrBefore: target), fedIndex)
+                note("空档 \(String(format: "%.1f", stalledSeconds))s，跳到第 \(k)/\(count) 帧追赶")
+                fedIndex = k
+                layer.flush()
+            }
+
             if count > fedIndex {
                 let first = parser.samples[fedIndex]
                 let last = parser.samples[count - 1]
                 let start = first.offset
                 let end = last.offset + last.size - 1
                 if end < size {
+                    let tFetch = Date()
                     if let chunk = await range(mediaURL, start, end) {
+                        lastFetchMs = Int(Date().timeIntervalSince(tFetch) * 1000)
                         var fed = 0
                         while fedIndex < count {
                             let s = parser.samples[fedIndex]
@@ -197,7 +214,8 @@ final class Mp4TailPlayer: ObservableObject {
                             if pending.count > bufferCap {
                                 pending.removeFirst(pending.count - bufferCap)
                             }
-                            status = "连续播放 · 落后 \(String(format: "%.1f", behind))s"
+                            status = String(format: "连续 · 缓冲 %.1fs · 读 %dms · 最大空档 %.1fs",
+                                            Double(pending.count) / 30.0, lastFetchMs, maxGap)
                         }
                     }
                 } else {
@@ -218,6 +236,11 @@ final class Mp4TailPlayer: ObservableObject {
             }
 
             behind = max(0, Double(parser.samples.count - fedIndex + pending.count) / Double(max(1, parser.fps)))
+            // 最大空档按 30 秒窗口滚动，方便在界面上看"最近有没有断流"
+            if Date().timeIntervalSince(gapMark) > 30 {
+                gapMark = Date()
+                maxGap = 0
+            }
             tickFPS()
             await sleep(0.5)
         }

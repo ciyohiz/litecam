@@ -40,7 +40,8 @@ struct RecFile: Identifiable, Hashable {
 
     var durationText: String {
         guard duration > 0 else { return "" }
-        let s = Int(duration)
+        // 实测该固件的 duration 单位是厘秒（11300 = 113 秒），不是毫秒
+        let s = Int(duration / 100)
         return String(format: "%d:%02d", s / 60, s % 60)
     }
 
@@ -180,17 +181,26 @@ struct GalleryView: View {
             return
         }
 
-        let type = isPhoto ? "1" : "0"
+        // 实测：视频 type=0，照片 type=3（目录 mnt/sd/Photo/Front/*.JPG）；
+        // type=1/2 在本固件上返回空数组，保留作为其他机型的兜底。
+        let types = isPhoto ? ["3", "1", "2"] : ["0"]
         do {
-            // start / end 是列表下标区间，end=0 只会返回正在录制的那一条
-            let rep = try await device.client(sign: false)
-                .requestReply("getfilelist.cgi",
-                              [("start", "0"), ("end", "9999"), ("type", type)],
-                              sign: false,
-                              timeout: 25)
-            let list = parse(rep.json).sorted { $0.name > $1.name }
+            var list: [RecFile] = []
+            var lastRep: DeviceClient.Reply?
+            var usedType = types[0]
+            for t in types {
+                let rep = try await device.client(sign: false)
+                    .requestReply("getfilelist.cgi",
+                                  [("start", "0"), ("end", "9999"), ("type", t)],
+                                  sign: false,
+                                  timeout: 25)
+                lastRep = rep
+                let l = parse(rep.json).sorted { $0.name > $1.name }
+                if !l.isEmpty { list = l; usedType = t; break }
+            }
+            guard let rep = lastRep else { return }
             debug = "HTTP \(rep.status) · \(rep.bytes)B · \(list.count) 条"
-            device.append("列表 type=\(type) → \(list.count) 条 / \(rep.bytes)B")
+            device.append("列表 type=\(usedType) → \(list.count) 条 / \(rep.bytes)B")
             files = list
             if list.isEmpty {
                 errorText = "设备返回 0 条（\(rep.bytes)B）\n\(DeviceClient.brief(rep.json, limit: 200))"
