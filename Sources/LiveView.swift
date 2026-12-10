@@ -6,22 +6,32 @@ struct LiveView: View {
     @EnvironmentObject var device: DeviceModel
     @StateObject private var rtsp = RTSPClient()
     @StateObject private var snap = SnapshotStreamer()
-    @State private var mode = 0          // 0 = 抓拍，1 = RTSP
+    @StateObject private var tail = TailPlayer()
+    @State private var mode = 0          // 0 = 跟随，1 = 抓拍，2 = RTSP
     @State private var showLog = false
 
-    private var active: Bool { mode == 0 ? snap.running : rtsp.running }
+    private var active: Bool {
+        switch mode {
+        case 0: return tail.running
+        case 1: return snap.running
+        default: return rtsp.running
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             ZStack {
                 Color.black
-                if mode == 0 {
+                switch mode {
+                case 0:
+                    PlayerLayerView(player: tail.player)
+                case 1:
                     if let img = snap.image {
                         Image(uiImage: img)
                             .resizable()
                             .scaledToFit()
                     }
-                } else {
+                default:
                     DisplayLayerView(display: rtsp.layer)
                 }
                 if !hasPicture {
@@ -33,7 +43,7 @@ struct LiveView: View {
                                 .font(.system(size: 40))
                                 .foregroundColor(.gray)
                         }
-                        Text(mode == 0 ? snap.status : rtsp.status)
+                        Text(statusText)
                             .foregroundColor(.white.opacity(0.85))
                             .font(.footnote)
                             .multilineTextAlignment(.center)
@@ -46,25 +56,33 @@ struct LiveView: View {
 
             VStack(spacing: 10) {
                 Picker("", selection: $mode) {
-                    Text("抓拍").tag(0)
-                    Text("RTSP").tag(1)
+                    Text("跟随").tag(0)
+                    Text("抓拍").tag(1)
+                    Text("RTSP").tag(2)
                 }
                 .pickerStyle(.segmented)
                 .onChange(of: mode) { _ in
                     snap.stop()
                     rtsp.stop()
+                    tail.stop()
                     start()
                 }
 
                 HStack(spacing: 10) {
                     Text(device.host).font(.caption)
                     Spacer()
-                    if mode == 0 {
+                    switch mode {
+                    case 0:
+                        Text(tail.status).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                        if tail.cycles > 0 {
+                            Text("第\(tail.cycles)轮").font(.caption2).foregroundColor(.green)
+                        }
+                    case 1:
                         Text(snap.status).font(.caption2).foregroundColor(.secondary).lineLimit(1)
                         if snap.fps > 0 {
                             Text(String(format: "%.1ffps", snap.fps)).font(.caption2).foregroundColor(.green)
                         }
-                    } else {
+                    default:
                         Text(rtsp.activePath).font(.caption2).foregroundColor(.secondary).lineLimit(1)
                         Text(rtsp.videoInfo).font(.caption2).foregroundColor(.secondary)
                         if rtsp.fps > 0 {
@@ -85,6 +103,7 @@ struct LiveView: View {
                     Button {
                         snap.stop()
                         rtsp.stop()
+                        tail.stop()
                     } label: {
                         Label("停止", systemImage: "stop.fill").frame(maxWidth: .infinity)
                     }
@@ -92,21 +111,20 @@ struct LiveView: View {
                     .disabled(!active)
                 }
 
-                if mode == 1, let err = rtsp.errorText {
+                if mode == 2, let err = rtsp.errorText {
                     Text(err).font(.footnote).foregroundColor(.red)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if mode == 0 {
-                    Text("抓拍模式每秒向记录仪要一张实拍照片，画面不快但一定能看到当前情况。")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
 
-                if mode == 1 {
+                Text(hintText)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if mode == 0 || mode == 2 {
                     DisclosureGroup(isExpanded: $showLog) {
                         VStack(alignment: .leading, spacing: 3) {
-                            ForEach(Array(rtsp.log.suffix(12).enumerated()), id: \.offset) { _, line in
+                            ForEach(Array((mode == 0 ? tail.log : rtsp.log).suffix(12).enumerated()), id: \.offset) { _, line in
                                 Text(line)
                                     .font(.system(size: 10, design: .monospaced))
                                     .foregroundColor(.secondary)
@@ -114,7 +132,7 @@ struct LiveView: View {
                             }
                         }
                     } label: {
-                        Text("RTSP 日志").font(.footnote)
+                        Text(mode == 0 ? "跟随日志" : "RTSP 日志").font(.footnote)
                     }
                 }
             }
@@ -124,19 +142,46 @@ struct LiveView: View {
         .onDisappear {
             snap.stop()
             rtsp.stop()
+            tail.stop()
+        }
+    }
+
+    private var hintText: String {
+        switch mode {
+        case 0:
+            return "跟随模式直接播记录仪正在写入的那个文件，每 4 秒重新贴到最新位置，画面比现实晚 3~6 秒，但是真视频。"
+        case 1:
+            return "抓拍模式每秒向记录仪要一张实拍照片，画面不快但一定能看到当前情况。"
+        default:
+            return "RTSP 模式走 554 端口，本机固件目前不应答，保留做备用。"
+        }
+    }
+
+    private var statusText: String {
+        switch mode {
+        case 0: return tail.status
+        case 1: return snap.status
+        default: return rtsp.status
         }
     }
 
     private var hasPicture: Bool {
-        if mode == 0 { return snap.image != nil }
-        return rtsp.fps > 0
+        switch mode {
+        case 0: return tail.cycles > 0
+        case 1: return snap.image != nil
+        default: return rtsp.fps > 0
+        }
     }
 
     private func start() {
         guard device.connected else { return }
-        if mode == 0 {
+        switch mode {
+        case 0:
+            device.append("跟随直播 \(device.host)")
+            tail.start(client: device.client(sign: false), host: device.host, seconds: 4.0)
+        case 1:
             snap.start(host: device.host)
-        } else {
+        default:
             device.append("RTSP 连接 \(device.host)")
             rtsp.start(host: device.host)
         }

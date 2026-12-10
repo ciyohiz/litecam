@@ -61,6 +61,12 @@ struct RecFile: Identifiable, Hashable {
         if !p.hasSuffix("/") { p += "/" }
         return URL(string: "http://\(host)\(p)\(name)")
     }
+
+    /// 加一次性 query，避免 AVPlayer 复用缓存里的旧 moov
+    func liveURL(host: String, token: Int) -> URL? {
+        guard let base = url(host: host)?.absoluteString else { return nil }
+        return URL(string: base + "?t=\(token)")
+    }
 }
 
 struct PlayItem: Identifiable {
