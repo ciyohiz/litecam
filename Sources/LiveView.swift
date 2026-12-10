@@ -5,23 +5,35 @@ import UIKit
 struct LiveView: View {
     @EnvironmentObject var device: DeviceModel
     @StateObject private var rtsp = RTSPClient()
+    @StateObject private var snap = SnapshotStreamer()
+    @State private var mode = 0          // 0 = 抓拍，1 = RTSP
     @State private var showLog = false
+
+    private var active: Bool { mode == 0 ? snap.running : rtsp.running }
 
     var body: some View {
         VStack(spacing: 0) {
             ZStack {
                 Color.black
-                DisplayLayerView(display: rtsp.layer)
-                if rtsp.status != "播放中 \(rtsp.activePath)" {
+                if mode == 0 {
+                    if let img = snap.image {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFit()
+                    }
+                } else {
+                    DisplayLayerView(display: rtsp.layer)
+                }
+                if !hasPicture {
                     VStack(spacing: 10) {
-                        if rtsp.running {
+                        if active {
                             ProgressView().tint(.white)
                         } else {
                             Image(systemName: "video.slash")
                                 .font(.system(size: 40))
                                 .foregroundColor(.gray)
                         }
-                        Text(rtsp.status)
+                        Text(mode == 0 ? snap.status : rtsp.status)
                             .foregroundColor(.white.opacity(0.85))
                             .font(.footnote)
                             .multilineTextAlignment(.center)
@@ -33,60 +45,100 @@ struct LiveView: View {
             .frame(maxWidth: .infinity)
 
             VStack(spacing: 10) {
-                HStack(spacing: 10) {
-                    Text(rtsp.activePath).font(.caption).lineLimit(1)
-                    Spacer()
-                    Text(rtsp.videoInfo).font(.caption2).foregroundColor(.secondary)
-                    if rtsp.fps > 0 {
-                        Text("\(rtsp.fps)fps").font(.caption2).foregroundColor(.green)
-                    }
+                Picker("", selection: $mode) {
+                    Text("抓拍").tag(0)
+                    Text("RTSP").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: mode) { _ in
+                    snap.stop()
+                    rtsp.stop()
+                    start()
                 }
 
-                if let err = rtsp.errorText {
-                    Text(err).font(.footnote).foregroundColor(.red)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 10) {
+                    Text(device.host).font(.caption)
+                    Spacer()
+                    if mode == 0 {
+                        Text(snap.status).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                        if snap.fps > 0 {
+                            Text(String(format: "%.1ffps", snap.fps)).font(.caption2).foregroundColor(.green)
+                        }
+                    } else {
+                        Text(rtsp.activePath).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                        Text(rtsp.videoInfo).font(.caption2).foregroundColor(.secondary)
+                        if rtsp.fps > 0 {
+                            Text("\(rtsp.fps)fps").font(.caption2).foregroundColor(.green)
+                        }
+                    }
                 }
 
                 HStack(spacing: 12) {
                     Button {
-                        device.append("RTSP 连接 \(device.host)")
-                        rtsp.start(host: device.host)
+                        start()
                     } label: {
                         Label("开始", systemImage: "play.fill").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(rtsp.running)
+                    .disabled(active)
 
                     Button {
+                        snap.stop()
                         rtsp.stop()
                     } label: {
                         Label("停止", systemImage: "stop.fill").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
-                    .disabled(!rtsp.running)
+                    .disabled(!active)
                 }
 
-                DisclosureGroup(isExpanded: $showLog) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(Array(rtsp.log.suffix(12).enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundColor(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                if mode == 1, let err = rtsp.errorText {
+                    Text(err).font(.footnote).foregroundColor(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if mode == 0 {
+                    Text("抓拍模式每秒向记录仪要一张实拍照片，画面不快但一定能看到当前情况。")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if mode == 1 {
+                    DisclosureGroup(isExpanded: $showLog) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(Array(rtsp.log.suffix(12).enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         }
+                    } label: {
+                        Text("RTSP 日志").font(.footnote)
                     }
-                } label: {
-                    Text("RTSP 日志").font(.footnote)
                 }
             }
             .padding()
         }
-        .navigationTitle("实时画面")
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            if !rtsp.running, device.connected {
-                rtsp.start(host: device.host)
-            }
+        .onAppear { start() }
+        .onDisappear {
+            snap.stop()
+            rtsp.stop()
+        }
+    }
+
+    private var hasPicture: Bool {
+        if mode == 0 { return snap.image != nil }
+        return rtsp.fps > 0
+    }
+
+    private func start() {
+        guard device.connected else { return }
+        if mode == 0 {
+            snap.start(host: device.host)
+        } else {
+            device.append("RTSP 连接 \(device.host)")
+            rtsp.start(host: device.host)
         }
     }
 }

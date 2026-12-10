@@ -4,31 +4,32 @@ import AVKit
 struct RecFile: Identifiable, Hashable {
     let id = UUID()
     var name: String
-    var path: String
+    var dir: String
     var size: Int64
     var duration: Double
-    var time: String
+    var detail: String
 
     init?(dict: [String: Any]) {
-        func pick(_ keys: [String]) -> Any? {
-            let lower = keys.map { $0.lowercased() }
-            for (k, v) in dict where lower.contains(k.lowercased()) { return v }
-            return nil
-        }
         func str(_ keys: [String]) -> String? {
-            guard let v = pick(keys) else { return nil }
-            if let s = v as? String { return s }
-            if let n = v as? NSNumber { return n.stringValue }
+            let lower = keys.map { $0.lowercased() }
+            for (k, v) in dict where lower.contains(k.lowercased()) {
+                if let s = v as? String { return s }
+                if let n = v as? NSNumber { return n.stringValue }
+            }
             return nil
         }
-        let p = str(["path", "filepath", "filePath", "url", "file"])
-        let n = str(["name", "filename", "fileName"])
-        guard p != nil || n != nil else { return nil }
-        path = p ?? ""
-        name = n ?? (p! as NSString).lastPathComponent
-        size = Int64(str(["size", "filesize", "fileSize"]) ?? "0") ?? 0
-        duration = Double(str(["duration", "time_progress", "length"]) ?? "0") ?? 0
-        time = str(["time", "starttime", "createtime", "date"]) ?? ""
+        guard let n = str(["name"]), !n.isEmpty else { return nil }
+        name = n
+        dir = str(["path"]) ?? ""
+        size = Int64(str(["size"]) ?? "0") ?? 0
+        // duration 单位是毫秒
+        duration = (Double(str(["duration"]) ?? "0") ?? 0) / 1000.0
+        let w = str(["width"]) ?? ""
+        let h = str(["height"]) ?? ""
+        let codec = (str(["videoencode"]) ?? "").uppercased()
+        let fps = str(["fps"]).map { "\($0)fps" } ?? ""
+        let dim = (w.isEmpty || h.isEmpty) ? "" : "\(w)x\(h)"
+        detail = [dim, codec, fps].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     var sizeText: String {
@@ -41,6 +42,24 @@ struct RecFile: Identifiable, Hashable {
         guard duration > 0 else { return "" }
         let s = Int(duration)
         return String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    /// 文件名形如 NO20261210-201815-001330F
+    var timeText: String {
+        let parts = name.components(separatedBy: "-")
+        guard parts.count >= 2, parts[0].count >= 10 else { return name }
+        let d = String(parts[0].suffix(8))
+        let t = parts[1]
+        guard d.count == 8, t.count >= 6 else { return name }
+        let idx = d.index(d.startIndex, offsetBy: 4)
+        return "\(d[d.startIndex..<idx])/\(d[idx...]) \(t.prefix(2)):\(t.dropFirst(2).prefix(2))"
+    }
+
+    func url(host: String) -> URL? {
+        var p = dir
+        if !p.hasPrefix("/") { p = "/" + p }
+        if !p.hasSuffix("/") { p += "/" }
+        return URL(string: "http://\(host)\(p)\(name)")
     }
 }
 
@@ -56,7 +75,6 @@ struct GalleryView: View {
     @State private var errorText: String?
     @State private var isPhoto = false
     @State private var playing: PlayItem?
-    @State private var downloading: String?
 
     var body: some View {
         NavigationStack {
@@ -68,32 +86,34 @@ struct GalleryView: View {
                 } else {
                     List(files) { f in
                         Button {
-                            Task { await downloadAndPlay(f) }
+                            guard let u = f.url(host: device.host) else { return }
+                            device.append("播放 \(u.lastPathComponent)")
+                            playing = PlayItem(url: u)
                         } label: {
                             HStack {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(f.name).lineLimit(1)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(f.timeText).font(.body)
                                     HStack(spacing: 8) {
-                                        if !f.sizeText.isEmpty { Text(f.sizeText) }
-                                        if !f.durationText.isEmpty { Text(f.durationText) }
-                                        if !f.time.isEmpty { Text(f.time) }
+                                        Text(f.durationText)
+                                        Text(f.sizeText)
+                                        Text(f.detail)
                                     }
-                                    .font(.caption)
+                                    .font(.caption2)
                                     .foregroundColor(.secondary)
+                                    Text(f.name)
+                                        .font(.system(size: 9, design: .monospaced))
+                                        .foregroundColor(.secondary.opacity(0.7))
+                                        .lineLimit(1)
                                 }
                                 Spacer()
-                                if downloading == f.name {
-                                    ProgressView()
-                                } else {
-                                    Image(systemName: "play.circle")
-                                        .font(.title3)
-                                }
+                                Image(systemName: "play.circle").font(.title3)
                             }
                         }
                     }
+                    .listStyle(.plain)
                 }
             }
-            .navigationTitle("录像")
+            .navigationTitle(files.isEmpty ? "录像" : "录像 \(files.count)")
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Picker("", selection: $isPhoto) {
@@ -102,6 +122,9 @@ struct GalleryView: View {
                     }
                     .pickerStyle(.segmented)
                     .frame(width: 140)
+                    .onChange(of: isPhoto) { _ in
+                        Task { await load() }
+                    }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
@@ -111,8 +134,18 @@ struct GalleryView: View {
             }
             .refreshable { await load() }
             .sheet(item: $playing) { item in
-                VideoPlayer(player: AVPlayer(url: item.url))
-                    .ignoresSafeArea()
+                NavigationStack {
+                    VideoPlayer(player: AVPlayer(url: item.url))
+                        .ignoresSafeArea()
+                        .toolbar {
+                            ToolbarItem(placement: .navigationBarTrailing) {
+                                Button("关闭") { playing = nil }
+                            }
+                        }
+                }
+            }
+            .task {
+                if files.isEmpty { await load() }
             }
         }
     }
@@ -125,98 +158,44 @@ struct GalleryView: View {
         await device.refreshSD()
         if device.sdState == "SDNONE" || device.sdState == "SDNEEDINSERT" {
             files = []
-            errorText = "记录仪没检测到存储卡（\(device.sdState)）。\n插卡并等它识别后再下拉刷新。"
+            errorText = "记录仪没检测到存储卡（\(device.sdState)）。\n插卡并等它识别后再刷新。"
             device.append("列表跳过：SD \(device.sdState)")
             return
         }
 
-        let now = Int(Date().timeIntervalSince1970)
         let type = isPhoto ? "1" : "0"
-        let signed = device.signEnabled
-
-        // 不同固件对 cgi 名和参数要求不一样，依次试
-        let attempts: [(String, [(String, String)], Bool)] = [
-            ("getfilelist.cgi", [("start", "0"), ("end", "\(now)"), ("type", type)], signed),
-            ("getfilelist.cgi", [("start", "0"), ("end", "\(now)"), ("type", type)], false),
-            ("newgetfilelist.cgi", [("start", "0"), ("end", "\(now)"), ("type", type)], signed),
-            ("newgetfilelist.cgi", [("start", "0"), ("end", "\(now)"), ("type", type)], false),
-            ("getfilelist.cgi", [], signed),
-            ("getfilelist.cgi", [], false)
-        ]
-
-        for (cgi, params, sign) in attempts {
-            do {
-                let json = try await device.client(sign: sign).request(cgi, params, sign: sign)
-                let list = parse(json)
-                let raw = DeviceClient.brief(json, limit: 160)
-                device.append("\(cgi) sign=\(sign) → \(list.count) 条  \(raw)")
-                if !list.isEmpty {
-                    files = list
-                    return
-                }
-            } catch {
-                device.append("\(cgi) sign=\(sign) 失败：\(error.localizedDescription)")
+        do {
+            // start / end 是列表下标区间，end=0 只会返回正在录制的那一条
+            let json = try await device.client(sign: false)
+                .request("getfilelist.cgi",
+                         [("start", "0"), ("end", "9999"), ("type", type)],
+                         sign: false)
+            let list = parse(json).sorted { $0.name > $1.name }
+            device.append("列表 type=\(type) → \(list.count) 条")
+            files = list
+            if list.isEmpty {
+                errorText = isPhoto ? "这台机器没有照片文件" : "没有录像文件"
             }
+        } catch {
+            files = []
+            errorText = "读取失败：\(error.localizedDescription)"
+            device.append("列表失败：\(error.localizedDescription)")
         }
-
-        files = []
-        errorText = "接口都返回空（SD 状态 \(device.sdState)）。去「诊断」跑一遍把结果发出来。"
     }
 
     private func parse(_ json: Any) -> [RecFile] {
-        var raw: [[String: Any]] = []
-        func scan(_ j: Any) {
-            if let arr = j as? [[String: Any]] {
-                raw.append(contentsOf: arr)
-                return
-            }
-            guard let d = j as? [String: Any] else { return }
-            for key in ["items", "filelist", "fileList", "files", "list", "data"] {
-                if let arr = d[key] as? [[String: Any]] {
-                    raw.append(contentsOf: arr)
-                    return
-                }
-            }
+        let inner = DeviceClient.value(json, ["Result"]) ?? json
+        if let arr = inner as? [[String: Any]] {
+            return arr.compactMap { RecFile(dict: $0) }
+        }
+        if let d = inner as? [String: Any] {
             for (_, v) in d {
-                if let arr = v as? [[String: Any]], !arr.isEmpty {
-                    raw.append(contentsOf: arr)
-                    return
+                if let arr = v as? [[String: Any]] {
+                    return arr.compactMap { RecFile(dict: $0) }
                 }
             }
         }
-        if let inner = DeviceClient.value(json, ["Result"]) {
-            scan(inner)
-        } else {
-            scan(json)
-        }
-        return raw.compactMap { RecFile(dict: $0) }
-    }
-
-    private func downloadAndPlay(_ f: RecFile) async {
-        if isPhoto { return }
-        downloading = f.name
-        defer { downloading = nil }
-        let urlString: String
-        if f.path.hasPrefix("/") {
-            urlString = "http://\(device.host)\(f.path)"
-        } else if f.path.hasPrefix("http") {
-            urlString = f.path
-        } else {
-            urlString = "http://\(device.host)/sd/\(f.path)"
-        }
-        guard let url = URL(string: urlString) else { return }
-        device.append("下载 \(urlString)")
-        do {
-            let (tmp, _) = try await URLSession.shared.download(from: url)
-            let dst = FileManager.default.temporaryDirectory
-                .appendingPathComponent(f.name.isEmpty ? UUID().uuidString + ".mp4" : f.name)
-            try? FileManager.default.removeItem(at: dst)
-            try FileManager.default.moveItem(at: tmp, to: dst)
-            playing = PlayItem(url: dst)
-        } catch {
-            device.append("下载失败：\(error.localizedDescription)")
-            errorText = "下载失败：\(error.localizedDescription)"
-        }
+        return []
     }
 }
 
@@ -237,5 +216,3 @@ struct ContentUnavailableViewCompat: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
-
-
