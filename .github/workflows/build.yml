@@ -1,0 +1,69 @@
+name: Build LiteCam
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate project
+        run: |
+          xcodegen generate
+          ls -la
+
+      - name: Build
+        run: |
+          set -uo pipefail
+          xcodebuild \
+            -project LiteCam.xcodeproj \
+            -scheme LiteCam \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build > build.log 2>&1 || true
+          grep -E ": error:|BUILD (SUCCEEDED|FAILED)" build.log | head -40 || true
+          grep -q "BUILD SUCCEEDED" build.log || { echo "build failed"; exit 1; }
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Release-iphoneos/LiteCam.app"
+          test -d "$APP"
+          rm -rf Payload build-ipa
+          mkdir -p Payload build-ipa
+          cp -R "$APP" Payload/
+          chmod -R 755 Payload/LiteCam.app
+          IPA="LiteCam-v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Payload/LiteCam.app/Info.plist)-build$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Payload/LiteCam.app/Info.plist).ipa"
+          /usr/bin/zip -qry "build-ipa/${IPA}" Payload
+          /usr/bin/unzip -l "build-ipa/${IPA}" | grep -q "Payload/LiteCam.app/Info.plist" || { echo "bad ipa"; exit 1; }
+          ls -lh "build-ipa/${IPA}"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: litecam-ipa
+          path: build-ipa/*.ipa
+          if-no-files-found: error
