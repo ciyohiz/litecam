@@ -81,6 +81,7 @@ struct GalleryView: View {
     @State private var errorText: String?
     @State private var isPhoto = false
     @State private var playing: PlayItem?
+    @State private var debug = ""
 
     var body: some View {
         NavigationStack {
@@ -117,6 +118,16 @@ struct GalleryView: View {
                         }
                     }
                     .listStyle(.plain)
+                    .safeAreaInset(edge: .bottom) {
+                        if !debug.isEmpty {
+                            Text(debug)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                                .background(.thinMaterial)
+                        }
+                    }
                 }
             }
             .navigationTitle(files.isEmpty ? "录像" : "录像 \(files.count)")
@@ -172,19 +183,21 @@ struct GalleryView: View {
         let type = isPhoto ? "1" : "0"
         do {
             // start / end 是列表下标区间，end=0 只会返回正在录制的那一条
-            let json = try await device.client(sign: false)
-                .request("getfilelist.cgi",
-                         [("start", "0"), ("end", "9999"), ("type", type)],
-                         sign: false)
-            let list = parse(json).sorted { $0.name > $1.name }
-            device.append("列表 type=\(type) → \(list.count) 条")
+            let rep = try await device.client(sign: false)
+                .requestReply("getfilelist.cgi",
+                              [("start", "0"), ("end", "9999"), ("type", type)],
+                              sign: false,
+                              timeout: 25)
+            let list = parse(rep.json).sorted { $0.name > $1.name }
+            debug = "HTTP \(rep.status) · \(rep.bytes)B · \(list.count) 条"
+            device.append("列表 type=\(type) → \(list.count) 条 / \(rep.bytes)B")
             files = list
             if list.isEmpty {
-                errorText = isPhoto ? "这台机器没有照片文件" : "没有录像文件"
+                errorText = "设备返回 0 条（\(rep.bytes)B）\n\(DeviceClient.brief(rep.json, limit: 200))"
             }
         } catch {
             files = []
-            errorText = "读取失败：\(error.localizedDescription)"
+            errorText = "读取失败：\(error.localizedDescription)\n主机 \(device.host)，请确认手机连的是记录仪 Wi-Fi"
             device.append("列表失败：\(error.localizedDescription)")
         }
     }

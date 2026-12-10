@@ -39,10 +39,16 @@ struct DeviceClient {
         return URL(string: "http://\(host)/cgi-bin/\(cgi)?\(q)")
     }
 
-    func request(_ cgi: String,
-                 _ params: [(String, String)] = [],
-                 sign: Bool? = nil,
-                 timeout: TimeInterval = 6) async throws -> Any {
+    struct Reply {
+        var json: Any
+        var bytes: Int
+        var status: Int
+    }
+
+    func requestReply(_ cgi: String,
+                      _ params: [(String, String)] = [],
+                      sign: Bool? = nil,
+                      timeout: TimeInterval = 20) async throws -> Reply {
         let useSign = sign ?? signEnabled
         guard let url = buildURL(cgi, params, sign: useSign) else {
             throw DeviceError(message: "URL 构造失败")
@@ -56,7 +62,7 @@ struct DeviceClient {
             throw DeviceError(message: "无 HTTP 响应")
         }
         guard (200..<300).contains(http.statusCode) else {
-            throw DeviceError(message: "HTTP \(http.statusCode)")
+            throw DeviceError(message: "HTTP \(http.statusCode)（\(data.count)B）")
         }
         guard !data.isEmpty else { throw DeviceError(message: "空响应") }
 
@@ -65,9 +71,21 @@ struct DeviceClient {
         if text.contains("}{") { text = text.replacingOccurrences(of: "}{", with: "},{") }
         if text.hasPrefix("{") && text.contains("},{") { text = "[" + text + "]" }
 
-        if let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) { return obj }
-        if let obj = try? JSONSerialization.jsonObject(with: data) { return obj }
-        throw DeviceError(message: "非 JSON：\(text.prefix(60))")
+        if let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) {
+            return Reply(json: obj, bytes: data.count, status: http.statusCode)
+        }
+        if let obj = try? JSONSerialization.jsonObject(with: data) {
+            return Reply(json: obj, bytes: data.count, status: http.statusCode)
+        }
+        throw DeviceError(message: "非 JSON \(data.count)B：\(text.prefix(60))")
+    }
+
+    func request(_ cgi: String,
+                 _ params: [(String, String)] = [],
+                 sign: Bool? = nil,
+                 timeout: TimeInterval = 6) async throws -> Any {
+        let r = try await requestReply(cgi, params, sign: sign, timeout: timeout)
+        return r.json
     }
 
     /// 从任意 JSON 里按候选 key 取值（大小写不敏感）

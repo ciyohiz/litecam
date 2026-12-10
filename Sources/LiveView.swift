@@ -6,8 +6,8 @@ struct LiveView: View {
     @EnvironmentObject var device: DeviceModel
     @StateObject private var rtsp = RTSPClient()
     @StateObject private var snap = SnapshotStreamer()
-    @StateObject private var tail = TailPlayer()
-    @State private var mode = 0          // 0 = 跟随，1 = 抓拍，2 = RTSP
+    @StateObject private var tail = Mp4TailPlayer()
+    @State private var mode = 0          // 0 = 连续，1 = 抓拍，2 = RTSP
     @State private var showLog = false
 
     private var active: Bool {
@@ -24,7 +24,7 @@ struct LiveView: View {
                 Color.black
                 switch mode {
                 case 0:
-                    PlayerLayerView(player: tail.player)
+                    DisplayLayerView(display: tail.layer)
                 case 1:
                     if let img = snap.image {
                         Image(uiImage: img)
@@ -56,7 +56,7 @@ struct LiveView: View {
 
             VStack(spacing: 10) {
                 Picker("", selection: $mode) {
-                    Text("跟随").tag(0)
+                    Text("连续").tag(0)
                     Text("抓拍").tag(1)
                     Text("RTSP").tag(2)
                 }
@@ -74,8 +74,9 @@ struct LiveView: View {
                     switch mode {
                     case 0:
                         Text(tail.status).font(.caption2).foregroundColor(.secondary).lineLimit(1)
-                        if tail.cycles > 0 {
-                            Text("第\(tail.cycles)轮").font(.caption2).foregroundColor(.green)
+                        Text(tail.resText).font(.caption2).foregroundColor(.secondary)
+                        if tail.fps > 0 {
+                            Text("\(tail.fps)fps").font(.caption2).foregroundColor(.green)
                         }
                     case 1:
                         Text(snap.status).font(.caption2).foregroundColor(.secondary).lineLimit(1)
@@ -132,7 +133,7 @@ struct LiveView: View {
                             }
                         }
                     } label: {
-                        Text(mode == 0 ? "跟随日志" : "RTSP 日志").font(.footnote)
+                        Text(mode == 0 ? "连续日志" : "RTSP 日志").font(.footnote)
                     }
                 }
             }
@@ -149,7 +150,7 @@ struct LiveView: View {
     private var hintText: String {
         switch mode {
         case 0:
-            return "跟随模式直接播记录仪正在写入的那个文件，每 4 秒重新贴到最新位置，画面比现实晚 3~6 秒，但是真视频。"
+            return "连续模式直接解析记录仪正在写的 MP4，把最新的帧喂给解码层，画面连续不换播放器，落后 1~3 秒。"
         case 1:
             return "抓拍模式每秒向记录仪要一张实拍照片，画面不快但一定能看到当前情况。"
         default:
@@ -167,7 +168,7 @@ struct LiveView: View {
 
     private var hasPicture: Bool {
         switch mode {
-        case 0: return tail.cycles > 0
+        case 0: return tail.fps > 0
         case 1: return snap.image != nil
         default: return rtsp.fps > 0
         }
@@ -177,8 +178,8 @@ struct LiveView: View {
         guard device.connected else { return }
         switch mode {
         case 0:
-            device.append("跟随直播 \(device.host)")
-            tail.start(client: device.client(sign: false), host: device.host, seconds: 4.0)
+            device.append("连续直播 \(device.host)")
+            tail.start(client: device.client(sign: false), host: device.host)
         case 1:
             snap.start(host: device.host)
         default:
