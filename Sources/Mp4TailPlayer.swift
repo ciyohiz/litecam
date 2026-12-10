@@ -27,7 +27,16 @@ final class Mp4TailPlayer: ObservableObject {
     private var fpsMark = Date()
     private var sessionBase: Double = 0     // 已喂过的时间，秒
 
+    // 节拍器：读到的帧先进缓冲，再由 30fps 定时器逐帧送出，
+    // 避免"设备一秒一小块 → 一秒钟内把 30 帧瞬间放完"的快进。
+    private var pending: [(Data, CMVideoFormatDescription, Int64)] = []
+    private var feedTimer: DispatchSourceTimer?
+    private var ptsNext: Int64 = 0
+    private var stalledSeconds: Double = 0
+
     private let timescale: Int32 = 30000
+    private let frameDur: Int64 = 1000       // 30000 / 30
+    private let bufferCap = 60               // 最多缓冲 2 秒
 
     init() {
         layer.videoGravity = .resizeAspect
@@ -44,6 +53,7 @@ final class Mp4TailPlayer: ObservableObject {
         sessionBase = 0
         log.removeAll()
         status = "启动中…"
+        startPacer()
         task = Task { [weak self] in
             await self?.run()
         }
@@ -53,8 +63,40 @@ final class Mp4TailPlayer: ObservableObject {
         running = false
         task?.cancel()
         task = nil
+        stopPacer()
         layer.flush()
         status = "已停止"
+    }
+
+    // MARK: - 节拍器
+
+    private func startPacer() {
+        pending.removeAll()
+        ptsNext = 0
+        stalledSeconds = 0
+        feedTimer?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now(), repeating: 1.0 / 30.0, leeway: .milliseconds(2))
+        t.setEventHandler { [weak self] in
+            guard let self, self.running else { return }
+            guard !self.pending.isEmpty else {
+                self.stalledSeconds += 1.0 / 30.0
+                return
+            }
+            let item = self.pending.removeFirst()
+            self.enqueue(item.0, fmt: item.1, pts: self.ptsNext, dur: self.frameDur)
+            self.ptsNext += self.frameDur
+            self.sessionBase = Double(self.ptsNext) / Double(self.timescale)
+            self.stalledSeconds = 0
+        }
+        t.resume()
+        feedTimer = t
+    }
+
+    private func stopPacer() {
+        feedTimer?.cancel()
+        feedTimer = nil
+        pending.removeAll()
     }
 
     // MARK: - 主循环
@@ -63,7 +105,6 @@ final class Mp4TailPlayer: ObservableObject {
         var currentName = ""
         var parser = MoovParser()
         var fedIndex = 0
-        var pts: Int64 = 0
         var lastSize = 0
         var staleTicks = 0
         var lastHeadFetch = Date.distantPast
@@ -84,13 +125,17 @@ final class Mp4TailPlayer: ObservableObject {
                 lastSize = 0
                 staleTicks = 0
                 lastHeadFetch = .distantPast
+                pending.removeAll()
                 status = "接入 \(file.name)"
             }
             guard let mediaURL = file.url(host: host) else { await sleep(1.0); continue }
             let size = Int(file.size)
 
-            // 2. 重建样本表（moov 约 69KB，留足余量）
-            if parser.samples.isEmpty || Date().timeIntervalSince(lastHeadFetch) > 0.4 {
+            // 2. 重建样本表：只在"手上没有可喂的样本"时才重读头，且至少间隔 0.9 秒，
+            //    避免每 0.4 秒拉 96~512KB 头把单线程 thttpd 压死。
+            let idle = parser.samples.isEmpty || fedIndex >= parser.samples.count
+            let sinceHead = Date().timeIntervalSince(lastHeadFetch)
+            if idle && sinceHead > 0.9 || sinceHead > 3.0 {
                 lastHeadFetch = Date()
                 if let head = await range(mediaURL, 0, headWindow), !head.isEmpty {
                     var p = MoovParser()
@@ -100,14 +145,14 @@ final class Mp4TailPlayer: ObservableObject {
                         // 样本表没覆盖到文件末尾，说明头窗口不够，放大重试
                         if let last = parser.samples.last {
                             let covered = last.offset + last.size
-                            if size - covered > 8_000_000, headWindow < 524287 {
-                                headWindow = min(524287, headWindow * 2)
+                            if size - covered > 8_000_000, headWindow < 262143 {
+                                headWindow = min(262143, headWindow * 2)
                                 lastHeadFetch = .distantPast
                             }
                         }
                     } else if parser.samples.isEmpty {
                         note("moov 解析失败（\(head.count)B）")
-                        if headWindow < 524287 { headWindow = min(524287, headWindow * 2) }
+                        if headWindow < 262143 { headWindow = min(262143, headWindow * 2) }
                         await sleep(0.6)
                         continue
                     }
@@ -135,8 +180,6 @@ final class Mp4TailPlayer: ObservableObject {
                 let end = last.offset + last.size - 1
                 if end < size {
                     if let chunk = await range(mediaURL, start, end) {
-                        var cursor = 0
-                        let dur = Int64(Double(timescale) / Double(max(1, parser.fps)))
                         var fed = 0
                         while fedIndex < count {
                             let s = parser.samples[fedIndex]
@@ -144,14 +187,18 @@ final class Mp4TailPlayer: ObservableObject {
                             guard rel >= 0, rel + s.size <= chunk.count else { break }
                             let data = chunk.subdata(in: rel..<(rel + s.size))
                             if let fmt = parser.format, !data.isEmpty {
-                                enqueue(data, fmt: fmt, pts: pts, dur: dur)
-                                pts += dur
-                                sessionBase = Double(pts) / Double(timescale)
+                                pending.append((data, fmt, frameDur))
                             }
                             fedIndex += 1
                             fed += 1
                         }
-                        if fed > 0 { status = "连续播放 · 落后 \(String(format: "%.1f", behind))s" }
+                        if fed > 0 {
+                            // 缓冲过深就丢最旧的，保证落后不超过 2 秒
+                            if pending.count > bufferCap {
+                                pending.removeFirst(pending.count - bufferCap)
+                            }
+                            status = "连续播放 · 落后 \(String(format: "%.1f", behind))s"
+                        }
                     }
                 } else {
                     // 样本表领先于实际文件长度，稍后再来
@@ -170,9 +217,9 @@ final class Mp4TailPlayer: ObservableObject {
                 currentName = ""
             }
 
-            behind = max(0, Double(parser.samples.count - fedIndex) / Double(max(1, parser.fps)))
+            behind = max(0, Double(parser.samples.count - fedIndex + pending.count) / Double(max(1, parser.fps)))
             tickFPS()
-            await sleep(0.4)
+            await sleep(0.5)
         }
     }
 
@@ -258,7 +305,7 @@ final class Mp4TailPlayer: ObservableObject {
     private func range(_ url: URL, _ from: Int, _ to: Int) async -> Data? {
         var req = URLRequest(url: url)
         req.setValue("bytes=\(from)-\(to)", forHTTPHeaderField: "Range")
-        req.timeoutInterval = 10
+        req.timeoutInterval = 4
         req.cachePolicy = .reloadIgnoringLocalCacheData
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
